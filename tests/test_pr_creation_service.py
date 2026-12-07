@@ -116,3 +116,16 @@ def test_create_pull_request_reports_pr_specific_github_auth_error(service):
                     target_branch="main",
                 ),
             )
+
+
+def test_update_pull_request_forwards_reviewers(service):
+    repo = {"provider": "github", "owner": "openai", "slug": "demo", "full_name": "openai/demo"}
+    provider = MagicMock()
+    provider.update_pull_request.return_value = {"number": 17, "title": "T", "state": "OPEN"}
+
+    with patch("services.pr_creation_service.build_provider_client_for_name", return_value=provider):
+        service.update_pull_request(repo, PullRequestUpdateRequest(pr_id=17, reviewers=["alice", "bob"]))
+        assert provider.update_pull_request.call_args.kwargs["reviewers"] == ["alice", "bob"]
+
+        service.update_pull_request(repo, PullRequestUpdateRequest(pr_id=17, reviewers=[]))
+        assert "reviewers" not in provider.update_pull_request.call_args.kwargs

@@ -23,6 +23,7 @@ class PullRequestUpdateRequest:
     title: Optional[str] = None
     description: Optional[str] = None
     target_branch: Optional[str] = None
+    reviewers: Optional[list[str]] = None
 
 
 class PullRequestCreationService:
@@ -119,12 +120,16 @@ class PullRequestCreationService:
         else:
             target_branch = None
 
+        update_kwargs = {}
+        if request.reviewers:
+            update_kwargs["reviewers"] = request.reviewers
         payload = provider.update_pull_request(
             repo_ref,
             request.pr_id,
             title=request.title.strip() if request.title is not None else None,
             description=request.description.strip() if request.description is not None else None,
             target_branch=target_branch,
+            **update_kwargs,
         )
 
         url = ""

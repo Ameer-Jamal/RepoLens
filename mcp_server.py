@@ -621,6 +621,7 @@ class RepoLensMCPBackend:
         slug: str = "",
         scope: str = "",
         repo_dir: str = "",
+        reviewers: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         repo = self.resolve_repository(
             provider=provider,
@@ -637,6 +638,7 @@ class RepoLensMCPBackend:
                 title=title,
                 description=description,
                 target_branch=target_branch,
+                reviewers=reviewers,
             ),
         )
 
@@ -2532,8 +2534,13 @@ def create_mcp_server(backend: RepoLensMCPBackend | None = None):
         slug: str = "",
         scope: str = "",
         repo_dir: str = "",
+        reviewers: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        """Update an existing GitHub or Bitbucket pull request."""
+        """Update an existing GitHub or Bitbucket pull request.
+
+        Use reviewers to add GitHub logins or Bitbucket account IDs and user UUIDs.
+        Omit reviewers or pass an empty list to keep the existing reviewer assignments.
+        """
         return backend.update_pull_request(
             pr_id=pr_id,
             title=title,
@@ -2544,6 +2551,7 @@ def create_mcp_server(backend: RepoLensMCPBackend | None = None):
             slug=slug,
             scope=scope,
             repo_dir=repo_dir,
+            reviewers=reviewers,
         )
 
     @app.tool()

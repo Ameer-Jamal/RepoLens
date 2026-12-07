@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Callable, Optional
 from urllib.parse import quote, unquote
+from uuid import UUID
 
 import requests
 
@@ -57,6 +58,23 @@ def _apply_bitbucket_rate_limit(url: str):
 def _is_rate_limited_exception(exc: Exception) -> bool:
     text = str(exc or "").lower()
     return "429" in text or "too many requests" in text or "rate limit" in text
+
+
+def _reviewer_names(reviewers: Optional[list[str]]) -> dict[str, str]:
+    names = {}
+    for reviewer in reviewers or []:
+        name = reviewer.strip()
+        if name:
+            names.setdefault(name.casefold(), name)
+    return names
+
+
+def _bitbucket_reviewer(identity: str) -> tuple[str, str]:
+    try:
+        uuid = UUID(identity)
+    except ValueError:
+        return "account_id", identity
+    return "uuid", f"{{{uuid}}}"
 
 
 def _get_bitbucket_page_with_resume(
@@ -279,6 +297,7 @@ class ProviderClient(ABC):
         title: Optional[str] = None,
         description: Optional[str] = None,
         target_branch: Optional[str] = None,
+        reviewers: Optional[list[str]] = None,
     ) -> dict:
         raise NotImplementedError
 
@@ -1131,6 +1150,7 @@ class BitbucketProviderClient(ProviderClient):
         title: Optional[str] = None,
         description: Optional[str] = None,
         target_branch: Optional[str] = None,
+        reviewers: Optional[list[str]] = None,
     ) -> dict:
         username, password = self._auth()
         url = (
@@ -1144,6 +1164,29 @@ class BitbucketProviderClient(ProviderClient):
             payload["description"] = description
         if target_branch is not None:
             payload["destination"] = {"branch": {"name": target_branch}}
+
+        requested = _reviewer_names(reviewers)
+        if requested:
+            current = requests.get(url, auth=(username, password), timeout=20)
+            current.raise_for_status()
+            current_pr = current.json()
+
+            # Bitbucket replaces the reviewer list when the field is supplied.
+            additions = {}
+            for identity in requested.values():
+                field, value = _bitbucket_reviewer(identity)
+                additions.setdefault((field, value.casefold()), {field: value})
+
+            existing = []
+            for reviewer in current_pr["reviewers"]:
+                uuid = reviewer.get("uuid")
+                account_id = reviewer.get("account_id")
+                existing.append({"uuid": uuid} if uuid else {"account_id": reviewer["account_id"]})
+                if uuid:
+                    additions.pop(("uuid", uuid.casefold()), None)
+                if account_id:
+                    additions.pop(("account_id", account_id.casefold()), None)
+            payload["reviewers"] = existing + list(additions.values())
 
         response = requests.put(url, auth=(username, password), json=payload, timeout=20)
         response.raise_for_status()
@@ -1768,6 +1811,7 @@ class GitHubProviderClient(ProviderClient):
         title: Optional[str] = None,
         description: Optional[str] = None,
         target_branch: Optional[str] = None,
+        reviewers: Optional[list[str]] = None,
     ) -> dict:
         url = f"https://api.github.com/repos/{repository.workspace}/{repository.slug}/pulls/{pr_id}"
         payload = {}
@@ -1785,7 +1829,17 @@ class GitHubProviderClient(ProviderClient):
             timeout=20,
         )
         response.raise_for_status()
-        return response.json()
+        result = response.json()
+        logins = list(_reviewer_names(reviewers).values())
+        if logins:
+            review_request = requests.post(
+                f"{url}/requested_reviewers",
+                headers=self._headers(),
+                json={"reviewers": logins},
+                timeout=20,
+            )
+            review_request.raise_for_status()
+        return result
 
     def get_pull_request_statuses(
         self,

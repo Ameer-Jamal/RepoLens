@@ -285,6 +285,17 @@ def test_update_pull_request(mock_backend):
     mock_update.assert_called_once()
 
 
+def test_update_pull_request_forwards_reviewers(mock_backend):
+    backend, _provider = mock_backend
+    with patch.object(backend.pr_creation_service, "update_pull_request") as mock_update:
+        mock_update.return_value = {"number": 17, "title": "New Title"}
+
+        backend.update_pull_request(pr_id=17, title="New Title", reviewers=["alice", "bob"])
+
+    request = mock_update.call_args.args[1]
+    assert request.reviewers == ["alice", "bob"]
+
+
 def test_create_pull_request_uses_direct_repo_args():
     config = MagicMock()
     config.get_provider.return_value = "bitbucket"

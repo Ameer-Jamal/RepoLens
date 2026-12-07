@@ -63,7 +63,12 @@ class _FakeBackend:
         }
 
     def update_pull_request(self, **kwargs):
-        return {"url": "https://example.com/pr/1", "number": 1, "title": kwargs.get("title", "")}
+        return {
+            "url": "https://example.com/pr/1",
+            "number": 1,
+            "title": kwargs.get("title", ""),
+            "reviewers": kwargs.get("reviewers"),
+        }
 
     def get_git_repository_context(self, **kwargs):
         return {"provider": "github", "owner": "openai", "slug": "demo", "default_branch": "main"}
@@ -235,6 +240,19 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
                 {"pr_id": "1", "title": "Updated Title", "repo_dir": "/tmp/demo"},
             )
             self.assertEqual(update_pr_result.structuredContent["title"], "Updated Title")
+
+            update_pr_reviewers_result = await session.call_tool(
+                "update_pull_request",
+                {
+                    "pr_id": "1",
+                    "title": "Updated Title",
+                    "repo_dir": "/tmp/demo",
+                    "reviewers": ["alice", "bob"],
+                },
+            )
+            self.assertEqual(
+                update_pr_reviewers_result.structuredContent["reviewers"], ["alice", "bob"]
+            )
 
             list_result = await session.call_tool("list_pull_requests", {"repo_dir": "/tmp/demo"})
             self.assertEqual(list_result.structuredContent["records"][0]["id"], 1)
