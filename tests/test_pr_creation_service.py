@@ -118,6 +118,20 @@ def test_create_pull_request_reports_pr_specific_github_auth_error(service):
             )
 
 
+def test_update_pull_request_passes_draft_only_when_set(service):
+    repo = {"provider": "bitbucket", "owner": "etqdev", "slug": "demo", "full_name": "etqdev/demo"}
+    provider = MagicMock()
+    provider.update_pull_request.return_value = {"id": 3, "title": "T", "state": "OPEN", "draft": False}
+
+    with patch("services.pr_creation_service.build_provider_client_for_name", return_value=provider):
+        result = service.update_pull_request(repo, PullRequestUpdateRequest(pr_id=3, draft=False))
+        assert provider.update_pull_request.call_args.kwargs["draft"] is False
+        assert result["draft"] is False
+
+        service.update_pull_request(repo, PullRequestUpdateRequest(pr_id=3, title="T"))
+        assert "draft" not in provider.update_pull_request.call_args.kwargs
+
+
 def test_update_pull_request_forwards_reviewers(service):
     repo = {"provider": "github", "owner": "openai", "slug": "demo", "full_name": "openai/demo"}
     provider = MagicMock()
@@ -129,3 +143,20 @@ def test_update_pull_request_forwards_reviewers(service):
 
         service.update_pull_request(repo, PullRequestUpdateRequest(pr_id=17, reviewers=[]))
         assert "reviewers" not in provider.update_pull_request.call_args.kwargs
+
+
+def test_update_request_keeps_old_positional_reviewer_binding(service):
+    # Older callers passed reviewers positionally; `draft` must stay appended last.
+    request = PullRequestUpdateRequest(17, "Title", "Desc", "main", ["alice", "bob"])
+    assert request.reviewers == ["alice", "bob"]
+    assert request.draft is None
+
+    repo = {"provider": "github", "owner": "openai", "slug": "demo", "full_name": "openai/demo"}
+    provider = MagicMock()
+    provider.update_pull_request.return_value = {"number": 17, "title": "Title", "state": "OPEN"}
+
+    with patch("services.pr_creation_service.build_provider_client_for_name", return_value=provider):
+        service.update_pull_request(repo, request)
+
+    assert provider.update_pull_request.call_args.kwargs["reviewers"] == ["alice", "bob"]
+    assert "draft" not in provider.update_pull_request.call_args.kwargs

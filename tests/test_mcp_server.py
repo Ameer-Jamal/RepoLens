@@ -1,7 +1,21 @@
+import io
+import json
+import os
+import sys
 import unittest
 from unittest.mock import patch
 
-from mcp_server import DEFAULT_DIFF_CHAR_LIMIT, create_mcp_server, main, should_refuse_tty_stdio
+import requests
+
+from mcp_server import (
+    DEFAULT_DIFF_CHAR_LIMIT,
+    build_arg_parser,
+    build_pipeline_wait,
+    create_mcp_server,
+    main,
+    run_pipeline_probe,
+    should_refuse_tty_stdio,
+)
 
 try:
     from mcp.shared.memory import create_connected_server_and_client_session
@@ -107,6 +121,9 @@ class _FakeBackend:
     def get_pipeline_log(self, run_id, step_id, **kwargs):
         return {"run_id": run_id, "step_id": step_id, "text": "ok"}
 
+    def prepare_pipeline_wait(self, run_id, provider, workspace, slug, thread_id=""):
+        return build_pipeline_wait(run_id, provider, workspace, slug, thread_id)
+
 
 class _FakeStdin:
     def __init__(self, is_tty):
@@ -161,6 +178,94 @@ class MCPServerLaunchTests(unittest.TestCase):
         self.assertEqual(fake_app.transport, "stdio")
 
 
+BB_UUID = "{12345678-1234-1234-1234-123456789abc}"
+PROBE_ARGV = ["--pipeline-probe", "--provider", "bitbucket", "--workspace", "acme", "--slug", "tests", "--run-id", BB_UUID]
+
+
+class PipelineWaitTests(unittest.TestCase):
+    def test_prepare_returns_command_handoff_with_separate_safe_args(self):
+        result = build_pipeline_wait("99", "GitHub", "acme", "tests", thread_id=BB_UUID.strip("{}"))
+        args = result["schedule_check_args"]
+        self.assertEqual(args["kind"], "command")
+        self.assertEqual(args["cwd"], os.path.dirname(args["argv"][1]))
+        self.assertEqual(set(args), {"title", "kind", "argv", "cwd", "interval_seconds",
+                                     "max_interval_seconds", "expires_in_seconds", "thread_id",
+                                     "instruction", "timeout_seconds"})
+        self.assertEqual(args["argv"][0], os.path.abspath(sys.executable))
+        self.assertTrue(os.path.isabs(args["argv"][1]))
+        self.assertTrue(args["argv"][1].endswith("mcp_server.py"))
+        self.assertEqual(args["argv"][2:], ["--pipeline-probe", "--provider", "github", "--workspace", "acme",
+                                               "--slug", "tests", "--run-id", "99"])
+        self.assertTrue(45 <= args["interval_seconds"]
+                        <= args["max_interval_seconds"] <= 120)
+        self.assertEqual(args["expires_in_seconds"], 7200)
+        self.assertEqual(args["thread_id"], BB_UUID.strip("{}"))
+        self.assertIn("never rerun", result["guidance"])
+        self.assertNotIn("thread_id", build_pipeline_wait("99", "github", "acme", "tests")["schedule_check_args"])
+        parsed = build_arg_parser().parse_args(args["argv"][2:])
+        self.assertEqual((parsed.pipeline_probe, parsed.run_id, parsed.slug), (True, "99", "tests"))
+
+    def test_prepare_normalizes_bitbucket_uuid_and_rejects_unsafe_input(self):
+        bare = BB_UUID.strip("{}")
+        self.assertEqual(build_pipeline_wait(bare, "bitbucket", "acme", "tests")["run_id"], BB_UUID)
+        for bad in [("99; rm -rf /", "github", "acme", "tests"), ("99", "gitlab", "acme", "tests"),
+                    ("99", "github", "../acme", "tests"), ("99", "github", "acme", "a b"),
+                    ("not-a-uuid", "bitbucket", "acme", "tests"), ("99", "github", "", "tests")]:
+            with self.assertRaises(ValueError):
+                build_pipeline_wait(*bad)
+        with self.assertRaises(ValueError):
+            build_pipeline_wait("99", "github", "acme", "tests", thread_id="x $(id)")
+
+    def _probe(self, status=None, error=None, argv=None):
+        args = build_arg_parser().parse_args(argv or PROBE_ARGV)
+        out = io.StringIO()
+        with patch("mcp_server.PipelineService") as service:
+            if error:
+                service.return_value.get_run_status.side_effect = error
+            else:
+                service.return_value.get_run_status.return_value = status
+            code = run_pipeline_probe(args, config=object(), out=out)
+        return code, json.loads(out.getvalue()), service
+
+    def test_probe_exit_codes_for_pending_success_failure_and_errors(self):
+        url = "https://bitbucket.org/acme/tests/pipelines/results/12"
+        base = {"run_id": BB_UUID, "provider": "bitbucket", "url": url}
+        code, payload, service = self._probe({**base, "status": "IN_PROGRESS", "conclusion": "", "terminal": False})
+        self.assertEqual((code, payload["state"], payload["url"]), (1, "pending", url))
+        service.return_value.get_run_status.assert_called_once_with(
+            {"provider": "bitbucket", "owner": "acme", "slug": "tests"}, BB_UUID)
+        code, payload, _ = self._probe({**base, "status": "COMPLETED", "conclusion": "SUCCESSFUL", "terminal": True})
+        self.assertEqual((code, payload["conclusion"]), (0, "SUCCESSFUL"))
+        code, payload, _ = self._probe({**base, "status": "COMPLETED", "conclusion": "FAILED", "terminal": True})
+        self.assertEqual((code, payload["state"], payload["conclusion"]), (0, "terminal", "FAILED"))
+        self.assertEqual(set(payload), {"state", "run_id", "provider", "status", "conclusion", "url"})
+
+        response = requests.Response()
+        response.status_code = 401
+        response._content = b'{"secret": "token-value"}'
+        code, payload, _ = self._probe(error=requests.HTTPError("401 for url", response=response))
+        self.assertEqual((code, payload["error"], payload["http_status"]), (2, "api_error", 401))
+        self.assertNotIn("token-value", json.dumps(payload))
+        code, payload, _ = self._probe(error=requests.ConnectionError("down"))
+        self.assertEqual((code, payload["error_type"]), (2, "ConnectionError"))
+        bad_argv = ["--pipeline-probe", "--provider", "github", "--workspace", "acme", "--slug", "tests", "--run-id", "abc"]
+        code, payload, service = self._probe(argv=bad_argv)
+        self.assertEqual((code, payload["error"]), (2, "invalid_input"))
+        service.assert_not_called()
+
+    def test_main_dispatches_probe_without_tty_check(self):
+        with patch("sys.argv", ["mcp_server.py", *PROBE_ARGV]), \
+                patch("mcp_server.run_pipeline_probe", return_value=1) as probe, \
+                patch("mcp_server.should_refuse_tty_stdio") as tty, \
+                patch("mcp_server.create_mcp_server") as create:
+            with self.assertRaises(SystemExit) as context:
+                main()
+        self.assertEqual(context.exception.code, 1)
+        probe.assert_called_once()
+        tty.assert_not_called()
+        create.assert_not_called()
+
+
 @unittest.skipIf(create_connected_server_and_client_session is None, "mcp dependency is unavailable")
 class MCPServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_tools_are_callable_over_in_memory_transport(self):
@@ -192,6 +297,15 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(run_result.structuredContent["steps"][0]["id"], "5")
             log_result = await session.call_tool("get_pipeline_log", {"run_id": "99", "step_id": "5"})
             self.assertEqual(log_result.structuredContent["text"], "ok")
+            self.assertIn("prepare_pipeline_wait", tool_names)
+            descriptions = {tool.name: tool.description or "" for tool in tools.tools}
+            self.assertIn("Snooze", descriptions["run_pipeline"])
+            self.assertIn("Snooze", descriptions["get_pipeline_run"])
+            wait_result = await session.call_tool(
+                "prepare_pipeline_wait",
+                {"run_id": "99", "provider": "github", "workspace": "acme", "slug": "tests"},
+            )
+            self.assertEqual(wait_result.structuredContent["schedule_check_args"]["kind"], "command")
 
             active_result = await session.call_tool("get_active_context", {})
             self.assertEqual(active_result.structuredContent["provider"], "github")

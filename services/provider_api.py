@@ -298,6 +298,7 @@ class ProviderClient(ABC):
         description: Optional[str] = None,
         target_branch: Optional[str] = None,
         reviewers: Optional[list[str]] = None,
+        draft: Optional[bool] = None,
     ) -> dict:
         raise NotImplementedError
 
@@ -1151,6 +1152,7 @@ class BitbucketProviderClient(ProviderClient):
         description: Optional[str] = None,
         target_branch: Optional[str] = None,
         reviewers: Optional[list[str]] = None,
+        draft: Optional[bool] = None,
     ) -> dict:
         username, password = self._auth()
         url = (
@@ -1164,6 +1166,8 @@ class BitbucketProviderClient(ProviderClient):
             payload["description"] = description
         if target_branch is not None:
             payload["destination"] = {"branch": {"name": target_branch}}
+        if draft is not None:
+            payload["draft"] = draft
 
         requested = _reviewer_names(reviewers)
         if requested:
@@ -1812,6 +1816,7 @@ class GitHubProviderClient(ProviderClient):
         description: Optional[str] = None,
         target_branch: Optional[str] = None,
         reviewers: Optional[list[str]] = None,
+        draft: Optional[bool] = None,
     ) -> dict:
         url = f"https://api.github.com/repos/{repository.workspace}/{repository.slug}/pulls/{pr_id}"
         payload = {}
@@ -1822,14 +1827,39 @@ class GitHubProviderClient(ProviderClient):
         if target_branch is not None:
             payload["base"] = target_branch
 
-        response = requests.patch(
-            url,
-            headers=self._headers(),
-            json=payload,
-            timeout=20,
-        )
+        if draft is not None and not payload:
+            response = requests.get(url, headers=self._headers(), timeout=20)
+        else:
+            response = requests.patch(url, headers=self._headers(), json=payload, timeout=20)
         response.raise_for_status()
         result = response.json()
+        if draft is not None and result.get("draft") is not draft:
+            # The REST API cannot change draft state; GitHub requires the GraphQL mutation.
+            mutation = "markPullRequestReadyForReview" if not draft else "convertPullRequestToDraft"
+            graphql = requests.post(
+                "https://api.github.com/graphql",
+                headers=self._headers(),
+                json={
+                    "query": f"mutation($id: ID!) {{ {mutation}(input: {{pullRequestId: $id}}) "
+                             "{ pullRequest { isDraft } } }",
+                    "variables": {"id": result["node_id"]},
+                },
+                timeout=20,
+            )
+            graphql.raise_for_status()
+            body = graphql.json() or {}
+            errors = body.get("errors")
+            if errors:
+                raise ValueError(f"Could not change draft state: {errors}")
+            mutation_result = (body.get("data") or {}).get(mutation) or {}
+            confirmed = (mutation_result.get("pullRequest") or {}).get("isDraft")
+            if not isinstance(confirmed, bool):
+                raise ValueError("Could not change draft state: GitHub did not report the draft state.")
+            if confirmed != draft:
+                raise ValueError(
+                    f"Could not change draft state: GitHub reported draft={confirmed} instead of {draft}."
+                )
+            result["draft"] = confirmed
         logins = list(_reviewer_names(reviewers).values())
         if logins:
             review_request = requests.post(

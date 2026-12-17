@@ -135,6 +135,7 @@ Read tools do not change provider data. The explicitly named create, update, com
 - `list_pipeline_runs` (List recent runs)
 - `get_pipeline_run` (Inspect run status and steps or jobs)
 - `get_pipeline_log` (Read a bounded step or job log)
+- `prepare_pipeline_wait` (Build Snooze `schedule_check` arguments that wait for a run without AI polling)
 - `approve_pull_request` (Formally approve a pull request with an optional review comment)
 - `unapprove_pull_request` (Revoke or dismiss an approval on a pull request)
 - `request_changes_on_pr` (Submit a formal 'Request Changes' review on a pull request with feedback notes)
@@ -150,6 +151,7 @@ Read tools do not change provider data. The explicitly named create, update, com
 - `list_developer_candidates`
 - `create_pull_request` (Create one GitHub or Bitbucket PR from an existing remote branch)
 - `create_pull_request_with_changes` (Create a branch from file contents and/or a patch, commit, push, and open a PR in one call)
+- `update_pull_request` (Update PR details, add reviewers, or set `draft` to true or false. Omitted fields retain their values.)
 - `get_git_repository_context` (Infer provider, repository, remote, branch, and auth context from a local Git checkout)
 
 For AI-driven PR creation, a good workflow is:
@@ -348,6 +350,20 @@ Example MCP client environment:
 ```
 
 ---
+
+### Optional pipeline notifications
+
+RepoLens runs independently of Snooze. Use `get_pipeline_run` for a single status check. For scripts or other schedulers, the installed command checks an existing run once and prints JSON.
+
+```sh
+repolens-mcp --pipeline-probe --provider github --workspace OWNER --slug REPO --run-id 123456
+```
+
+Use a numeric GitHub run ID or a Bitbucket pipeline UUID with `--provider bitbucket`. If dispatch returns no ID, identify the run in `list_pipeline_runs` before scheduling. Exit code 1 means pending, 0 means finished (check `conclusion` for success or failure), and 2 means a lookup or input error.
+
+With Snooze installed on the same host, call `prepare_pipeline_wait` with the run ID, provider, workspace and slug. Pass the current Codex thread UUID as `thread_id` for one wake, or omit it for inbox delivery. Pass the returned `schedule_check_args` to Snooze's `schedule_check` once. Preparing the arguments alone does not start a wait.
+
+The worker needs access to the same Python installation and saved RepoLens credentials or its own environment variables. Credentials supplied only to the MCP process are not forwarded. Checks back off from 45 to 120 seconds and expire after two hours. Verify the conclusion once on delivery. A timeout or lookup error does not mean the pipeline failed.
 
 ## **AI Test Prompts**
 

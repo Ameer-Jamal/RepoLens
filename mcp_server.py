@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import date
 from typing import Any, Optional
+from uuid import UUID
 
 from ConfigManager import ConfigManager
 from services.RepositoryProvider import RepositoryProvider
@@ -36,6 +38,105 @@ def _parse_date(value: str) -> Optional[date]:
     if not text:
         return None
     return date.fromisoformat(text)
+
+
+PIPELINE_WAIT_MIN_INTERVAL = 45
+PIPELINE_WAIT_MAX_INTERVAL = 120
+PIPELINE_WAIT_EXPIRY_SECONDS = 7200
+PROBE_EXIT_TERMINAL, PROBE_EXIT_PENDING, PROBE_EXIT_ERROR = 0, 1, 2
+_REPO_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_GITHUB_RUN_ID = re.compile(r"^[0-9]{1,20}$")
+
+
+def validate_pipeline_target(run_id: str, provider: str, workspace: str, slug: str) -> dict[str, str]:
+    """Validate probe inputs so they are safe to pass as separate command arguments."""
+    provider = (provider or "").strip().lower()
+    run_id, workspace, slug = (run_id or "").strip(), (workspace or "").strip(), (slug or "").strip()
+    if provider not in {"github", "bitbucket"}:
+        raise ValueError("provider must be 'github' or 'bitbucket'.")
+    if not _REPO_PART.match(workspace) or not _REPO_PART.match(slug):
+        raise ValueError("workspace and slug must be plain repository names (letters, digits, '.', '_', '-').")
+    if provider == "github":
+        if not _GITHUB_RUN_ID.fullmatch(run_id):
+            raise ValueError("run_id must be a numeric GitHub run ID.")
+    else:
+        run_id = "{" + str(UUID(run_id)) + "}"
+    return {"run_id": run_id, "provider": provider, "workspace": workspace, "slug": slug}
+
+
+def build_pipeline_wait(run_id: str, provider: str, workspace: str, slug: str, thread_id: str = "") -> dict[str, Any]:
+    """Build Snooze schedule_check arguments for a command-kind status probe. Performs no network calls."""
+    target = validate_pipeline_target(run_id, provider, workspace, slug)
+    thread_id = (thread_id or "").strip()
+    if thread_id:
+        thread_id = str(UUID(thread_id))
+    command = [
+        os.path.abspath(sys.executable), os.path.abspath(__file__), "--pipeline-probe",
+        "--provider", target["provider"], "--workspace", target["workspace"],
+        "--slug", target["slug"], "--run-id", target["run_id"],
+    ]
+    args: dict[str, Any] = {
+        "kind": "command",
+        "argv": command,
+        "cwd": os.path.dirname(command[1]),
+        "interval_seconds": PIPELINE_WAIT_MIN_INTERVAL,
+        "max_interval_seconds": PIPELINE_WAIT_MAX_INTERVAL,
+        "expires_in_seconds": PIPELINE_WAIT_EXPIRY_SECONDS,
+        "timeout_seconds": 45,
+        "title": f"{target['provider']} {target['workspace']}/{target['slug']} {target['run_id']}",
+        "instruction": (
+            f"Check {target['provider']} {target['workspace']}/{target['slug']} run {target['run_id']} "
+            "once with get_pipeline_run. Report its actual conclusion and URL or the wait error. "
+            "Never rerun, poll, or schedule another wake."
+        ),
+    }
+    if thread_id:
+        args["thread_id"] = thread_id
+    return {
+        **target,
+        "schedule_check_args": args,
+        "guidance": (
+            "Pass schedule_check_args unchanged to Snooze schedule_check. Do not poll get_pipeline_run in a loop. "
+            "The probe exits 1 while pending, 0 when the run reaches a terminal state (including failures), "
+            "and 2 on API or input errors. On the final wake, call get_pipeline_run once to verify the result; "
+            "never rerun or re-dispatch the pipeline automatically."
+        ),
+    }
+
+
+def run_pipeline_probe(args: argparse.Namespace, config: HeadlessConfig | None = None, out: Any = None) -> int:
+    """One-shot status check for scheduled wakeups. Prints concise JSON; never logs or secrets."""
+    out = out or sys.stdout
+    try:
+        target = validate_pipeline_target(args.run_id or "", args.provider or "", args.workspace or "", args.slug or "")
+    except ValueError as exc:
+        print(json.dumps({"state": "error", "error": "invalid_input", "message": str(exc)}), file=out)
+        return PROBE_EXIT_ERROR
+    try:
+        service = PipelineService(config or build_headless_config(args))
+        result = service.get_run_status(
+            {"provider": target["provider"], "owner": target["workspace"], "slug": target["slug"]},
+            target["run_id"],
+        )
+    except Exception as exc:  # noqa: BLE001 - report the class only, never response bodies or headers
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        payload = {"state": "error", "error": "api_error", "run_id": target["run_id"], "provider": target["provider"]}
+        if status_code:
+            payload["http_status"] = status_code
+        else:
+            payload["error_type"] = type(exc).__name__
+        print(json.dumps(payload), file=out)
+        return PROBE_EXIT_ERROR
+    terminal = bool(result.get("terminal"))
+    print(json.dumps({
+        "state": "terminal" if terminal else "pending",
+        "run_id": result.get("run_id", target["run_id"]),
+        "provider": target["provider"],
+        "status": result.get("status", ""),
+        "conclusion": result.get("conclusion", ""),
+        "url": result.get("url", ""),
+    }), file=out)
+    return PROBE_EXIT_TERMINAL if terminal else PROBE_EXIT_PENDING
 
 
 def _clamp_diff_limit(value: int) -> int:
@@ -82,6 +183,9 @@ class RepoLensMCPBackend:
     def get_pipeline_run(self, run_id: str, *, provider="", workspace="", slug="", scope="", repo_dir=""):
         repo = self._pipeline_repo(provider, workspace, slug, scope, repo_dir)
         return {"repository": self._repo_identity(repo), **self.pipeline_service.get_run(repo, run_id)}
+
+    def prepare_pipeline_wait(self, run_id: str, provider: str, workspace: str, slug: str, thread_id: str = ""):
+        return build_pipeline_wait(run_id, provider, workspace, slug, thread_id)
 
     def get_pipeline_log(self, run_id: str, step_id: str, *, max_chars=256000,
                          provider="", workspace="", slug="", scope="", repo_dir=""):
@@ -622,6 +726,7 @@ class RepoLensMCPBackend:
         scope: str = "",
         repo_dir: str = "",
         reviewers: Optional[list[str]] = None,
+        draft: Optional[bool] = None,
     ) -> dict[str, Any]:
         repo = self.resolve_repository(
             provider=provider,
@@ -639,6 +744,7 @@ class RepoLensMCPBackend:
                 description=description,
                 target_branch=target_branch,
                 reviewers=reviewers,
+                draft=draft,
             ),
         )
 
@@ -2535,8 +2641,9 @@ def create_mcp_server(backend: RepoLensMCPBackend | None = None):
         scope: str = "",
         repo_dir: str = "",
         reviewers: Optional[list[str]] = None,
+        draft: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Update an existing GitHub or Bitbucket pull request.
+        """Update a GitHub or Bitbucket pull request. Set draft=false to mark it ready for review.
 
         Use reviewers to add GitHub logins or Bitbucket account IDs and user UUIDs.
         Omit reviewers or pass an empty list to keep the existing reviewer assignments.
@@ -2552,6 +2659,7 @@ def create_mcp_server(backend: RepoLensMCPBackend | None = None):
             scope=scope,
             repo_dir=repo_dir,
             reviewers=reviewers,
+            draft=draft,
         )
 
     @app.tool()
@@ -2603,7 +2711,12 @@ def create_mcp_server(backend: RepoLensMCPBackend | None = None):
     def run_pipeline(branch: str, pipeline_id: str, inputs: Optional[dict[str, str]] = None,
                      kind: str = "", provider: str = "", workspace: str = "", slug: str = "",
                      scope: str = "", repo_dir: str = "") -> dict[str, Any]:
-        """Start a GitHub Actions workflow or Bitbucket pipeline with ordinary input values."""
+        """Start a GitHub Actions workflow or Bitbucket pipeline with ordinary input values.
+
+        Returns the run details without scheduling anything. If Snooze is available, use
+        prepare_pipeline_wait with a confirmed run_id and pass schedule_check_args to Snooze.
+        Never start the same pipeline again just because a wait expired or a run failed.
+        """
         return backend.run_pipeline(branch, pipeline_id, inputs=inputs, kind=kind, provider=provider,
                                     workspace=workspace, slug=slug, scope=scope, repo_dir=repo_dir)
 
@@ -2619,9 +2732,26 @@ def create_mcp_server(backend: RepoLensMCPBackend | None = None):
     @app.tool()
     def get_pipeline_run(run_id: str, provider: str = "", workspace: str = "", slug: str = "",
                          scope: str = "", repo_dir: str = "") -> dict[str, Any]:
-        """Get current pipeline status and steps or jobs for a run ID."""
+        """Get current pipeline status and steps or jobs for a run ID.
+
+        For optional background waits with Snooze, use prepare_pipeline_wait and schedule_check.
+        On the final wake,
+        call this tool once to verify the outcome and never rerun the pipeline.
+        """
         return backend.get_pipeline_run(run_id, provider=provider, workspace=workspace,
                                         slug=slug, scope=scope, repo_dir=repo_dir)
+
+    @app.tool()
+    def prepare_pipeline_wait(run_id: str, provider: str, workspace: str, slug: str,
+                              thread_id: str = "") -> dict[str, Any]:
+        """Return ready-to-pass Snooze schedule_check args (kind "command") that wait for a pipeline run.
+
+        Makes no provider calls and does not poll. The command runs a one-shot RepoLens status probe
+        using the existing RepoLens configuration: exit 1 pending, 0 terminal (success or failure),
+        2 API/input error. Interval 45-120s, expiry 2h. Pass the current Codex thread UUID to wake once, or omit for inbox only. On the final wake call
+        get_pipeline_run once to verify; never rerun the pipeline.
+        """
+        return backend.prepare_pipeline_wait(run_id, provider, workspace, slug, thread_id)
 
     @app.tool()
     def get_pipeline_log(run_id: str, step_id: str, max_chars: int = 256000,
@@ -2786,6 +2916,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--active-repo-clone-url")
     parser.add_argument("--active-repo-html-url")
     parser.add_argument("--active-repo-local-dir")
+    parser.add_argument("--pipeline-probe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--workspace", help=argparse.SUPPRESS)
+    parser.add_argument("--slug", help=argparse.SUPPRESS)
+    parser.add_argument("--run-id", help=argparse.SUPPRESS)
     return parser
 
 
@@ -2798,6 +2932,8 @@ def should_refuse_tty_stdio(stdin: Any = None) -> bool:
 def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.pipeline_probe:
+        sys.exit(run_pipeline_probe(args))
     if not args.allow_tty_stdio and should_refuse_tty_stdio():
         parser.exit(
             2,

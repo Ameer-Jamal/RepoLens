@@ -24,6 +24,8 @@ class PullRequestUpdateRequest:
     description: Optional[str] = None
     target_branch: Optional[str] = None
     reviewers: Optional[list[str]] = None
+    # `draft` is appended last so older positional callers keep binding `reviewers`.
+    draft: Optional[bool] = None
 
 
 class PullRequestCreationService:
@@ -121,6 +123,8 @@ class PullRequestCreationService:
             target_branch = None
 
         update_kwargs = {}
+        if request.draft is not None:
+            update_kwargs["draft"] = request.draft
         if request.reviewers:
             update_kwargs["reviewers"] = request.reviewers
         payload = provider.update_pull_request(
@@ -154,4 +158,5 @@ class PullRequestCreationService:
             "url": url,
             "target_branch": payload.get("destination", {}).get("branch", {}).get("name") or payload.get("base", {}).get("ref") or (request.target_branch if request.target_branch is not None else ""),
             "state": (payload.get("state") or "OPEN").upper(),
+            "draft": bool(payload.get("draft")),
         }

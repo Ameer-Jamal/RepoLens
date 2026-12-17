@@ -56,3 +56,77 @@ def test_github_requests_reviewers_via_additive_endpoint():
     assert update.call_args.kwargs["json"] == {"title": "Title"}
     assert post.call_args.args[0].endswith("/pulls/42/requested_reviewers")
     assert post.call_args.kwargs["json"] == {"reviewers": ["alice", "bob"]}
+
+
+@pytest.mark.parametrize("draft,mutation", [
+    (False, "markPullRequestReadyForReview"),
+    (True, "convertPullRequestToDraft"),
+])
+def test_github_draft_only_update_uses_get_instead_of_empty_patch(draft, mutation):
+    client = GitHubProviderClient(Mock())
+    client._headers = Mock(return_value={})
+    with patch("requests.get") as get, patch("requests.patch") as update, patch("requests.post") as post:
+        get.return_value.json.return_value = {
+            "number": 42,
+            "node_id": "PR_node",
+            "draft": not draft,
+            "state": "open",
+        }
+        post.return_value.json.return_value = {
+            "data": {mutation: {"pullRequest": {"isDraft": draft}}},
+        }
+        result = client.update_pull_request(repository("github"), "42", draft=draft)
+
+    update.assert_not_called()
+    assert get.call_args.args[0].endswith("/pulls/42")
+    assert post.call_args.args[0] == "https://api.github.com/graphql"
+    assert mutation in post.call_args.kwargs["json"]["query"]
+    assert result["draft"] is draft
+
+
+def test_github_draft_only_update_requires_a_confirming_mutation_response():
+    client = GitHubProviderClient(Mock())
+    client._headers = Mock(return_value={})
+    with patch("requests.get") as get, patch("requests.patch") as update, patch("requests.post") as post:
+        get.return_value.json.return_value = {
+            "number": 42,
+            "node_id": "PR_node",
+            "draft": True,
+            "state": "open",
+        }
+        post.return_value.json.return_value = {"data": {}}
+        with pytest.raises(ValueError, match="did not report the draft state"):
+            client.update_pull_request(repository("github"), "42", draft=False)
+
+    update.assert_not_called()
+
+
+def test_github_draft_only_update_rejects_a_mismatched_mutation_response():
+    client = GitHubProviderClient(Mock())
+    client._headers = Mock(return_value={})
+    with patch("requests.get") as get, patch("requests.patch") as update, patch("requests.post") as post:
+        get.return_value.json.return_value = {
+            "number": 42,
+            "node_id": "PR_node",
+            "draft": True,
+            "state": "open",
+        }
+        post.return_value.json.return_value = {
+            "data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": True}}},
+        }
+        with pytest.raises(ValueError, match="reported draft=True instead of False"):
+            client.update_pull_request(repository("github"), "42", draft=False)
+
+    update.assert_not_called()
+
+
+def test_bitbucket_draft_only_update_sends_only_the_draft_flag():
+    client = BitbucketProviderClient(Mock())
+    client._auth = Mock(return_value=("account", "token"))
+    with patch("requests.get") as get, patch("requests.put") as put:
+        put.return_value.json.return_value = {"id": 42, "draft": True, "state": "OPEN"}
+        result = client.update_pull_request(repository("bitbucket"), "42", draft=True)
+
+    get.assert_not_called()
+    assert put.call_args.kwargs["json"] == {"draft": True}
+    assert result["draft"] is True

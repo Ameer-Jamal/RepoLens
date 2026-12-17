@@ -166,3 +166,55 @@ class PipelineServiceTests(unittest.TestCase):
         with patch.object(self.service, "_request", side_effect=[first, second]):
             result = self.service.list_pipelines(GH, "main")
         self.assertEqual([p["id"] for p in result], ["1", "2"])
+
+    @patch("services.pipeline_service.build_provider_client_for_name")
+    def test_run_status_fetches_only_the_run_record(self, client_factory):
+        client_factory.return_value._headers.return_value = {}
+        client_factory.return_value._auth.return_value = ("person@example.com", "token")
+        cases = [
+            (GH, {"id": 99, "status": "in_progress", "conclusion": None,
+                  "html_url": "https://github.com/acme/tests/actions/runs/99"}, "99", False, ""),
+            (GH, {"id": 99, "status": "completed", "conclusion": "failure"}, "99", True, "failure"),
+            (BB, {"state": {"name": "IN_PROGRESS"}, "build_number": 12}, "{run}", False, ""),
+            (BB, {"state": {"name": "COMPLETED", "result": {"name": "SUCCESSFUL"}}, "build_number": 12},
+             "{run}", True, "SUCCESSFUL"),
+            (BB, {"state": {"name": "COMPLETED", "result": {"name": "FAILED"}}, "build_number": 12},
+             "{run}", True, "FAILED"),
+        ]
+        for repo, body, run_id, terminal, conclusion in cases:
+            response = Mock()
+            response.json.return_value = body
+            with patch.object(self.service, "_request", return_value=response) as request:
+                result = self.service.get_run_status(repo, run_id)
+            request.assert_called_once()
+            self.assertNotIn("steps", request.call_args.args[1])
+            self.assertNotIn("jobs", request.call_args.args[1])
+            self.assertEqual((result["terminal"], result["conclusion"]), (terminal, conclusion))
+            self.assertNotIn("steps", result)
+            expected_url = ("https://github.com/acme/tests/actions/runs/99" if repo is GH
+                            else "https://bitbucket.org/acme/tests/pipelines/results/12")
+            self.assertEqual(result["url"], expected_url)
+
+    @patch("services.pipeline_service.build_provider_client_for_name")
+    def test_bitbucket_build_number_link_fallback_for_run_and_get_run(self, client_factory):
+        client_factory.return_value._auth.return_value = ("person@example.com", "token")
+        client_factory.return_value.branch_exists.return_value = True
+        pipeline = {"id": "default", "kind": "branch", "inputs": []}
+        response = Mock()
+        response.json.return_value = {"uuid": "{run-1}", "build_number": 42, "links": {}}
+        with patch.object(self.service, "list_pipelines", return_value=[pipeline]), patch.object(
+            self.service, "_request", return_value=response
+        ):
+            started = self.service.run_pipeline(BB, "main", "default")
+        self.assertEqual(started["url"], "https://bitbucket.org/acme/tests/pipelines/results/42")
+        self.assertEqual(started["build_number"], 42)
+        run = Mock()
+        run.json.return_value = {"state": {"name": "COMPLETED", "result": {"name": "SUCCESSFUL"}}, "build_number": 42}
+        steps = Mock()
+        steps.json.return_value = {"values": []}
+        with patch.object(self.service, "_request", side_effect=[run, steps]):
+            result = self.service.get_run(BB, "{run-1}")
+        self.assertEqual(result["url"], "https://bitbucket.org/acme/tests/pipelines/results/42")
+        run.json.return_value = {"state": {"name": "COMPLETED"}, "links": {"html": {"href": "https://bitbucket.org/x"}}}
+        with patch.object(self.service, "_request", side_effect=[run, steps]):
+            self.assertEqual(self.service.get_run(BB, "{run-1}")["url"], "https://bitbucket.org/x")

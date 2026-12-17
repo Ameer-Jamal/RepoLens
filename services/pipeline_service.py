@@ -15,6 +15,23 @@ from services.provider_api import build_provider_client_for_name
 LOG_LIMIT = 256_000
 
 
+def run_web_url(provider, repo, payload, run_id=""):
+    """Direct web link for a run, falling back to a URL built from the run number."""
+    owner = repo.get("owner") or repo.get("workspace") or ""
+    slug = repo.get("slug") or repo.get("name") or ""
+    if provider == "github":
+        url = payload.get("html_url") or ""
+        run_id = str(payload.get("id") or payload.get("workflow_run_id") or run_id or "")
+        if not url and run_id.isdigit() and owner and slug:
+            url = f"https://github.com/{quote(owner, safe='')}/{quote(slug, safe='')}/actions/runs/{run_id}"
+        return url
+    url = ((payload.get("links") or {}).get("html") or {}).get("href") or ""
+    build_number = str(payload.get("build_number") or "")
+    if not url and build_number.isdigit() and owner and slug:
+        url = f"https://bitbucket.org/{quote(owner, safe='')}/{quote(slug, safe='')}/pipelines/results/{build_number}"
+    return url
+
+
 class PipelineService:
     def __init__(self, config):
         self.config = config
@@ -169,7 +186,8 @@ class PipelineService:
                                      headers=headers, auth=auth, json={"ref": branch, "inputs": values})
             payload = response.json() if response.content else {}
             run_id = str(payload.get("workflow_run_id") or "")
-            url = payload.get("html_url") or f"https://github.com/{repo['owner']}/{repo['slug']}/actions/workflows/{pipeline_id}"
+            url = run_web_url(provider, repo, payload, run_id) or (
+                f"https://github.com/{repo['owner']}/{repo['slug']}/actions/workflows/{pipeline_id}")
         else:
             if match["kind"] == "branch" and values:
                 raise ValueError("Variables require a custom Bitbucket pipeline.")
@@ -179,8 +197,11 @@ class PipelineService:
             payload = self._request("POST", f"{base}/pipelines/", headers=headers, auth=auth,
                                     json={"target": target, "variables": [{"key": k, "value": v} for k, v in values.items()]}).json()
             run_id = payload.get("uuid") or ""
-            url = ((payload.get("links") or {}).get("html") or {}).get("href") or ""
-        return {"run_id": run_id, "url": url, "provider": provider, "branch": branch, "pipeline_id": str(pipeline_id)}
+            url = run_web_url(provider, repo, payload)
+        result = {"run_id": run_id, "url": url, "provider": provider, "branch": branch, "pipeline_id": str(pipeline_id)}
+        if provider == "bitbucket" and payload.get("build_number"):
+            result["build_number"] = payload["build_number"]
+        return result
 
     def list_runs(self, repo, pipeline_id="", branch="", limit=30):
         provider, _, base, headers, auth = self._context(repo)
@@ -225,7 +246,7 @@ class PipelineService:
             jobs = self._pages(f"{base}/actions/runs/{escaped}/jobs?per_page=100", headers=headers, auth=auth, key="jobs")
             steps = [{"id": str(j.get("id")), "name": j.get("name") or "", "status": j.get("status") or "",
                       "conclusion": j.get("conclusion") or "", "steps": j.get("steps") or []} for j in jobs]
-            status, conclusion, url = run.get("status") or "", run.get("conclusion") or "", run.get("html_url") or ""
+            status, conclusion = run.get("status") or "", run.get("conclusion") or ""
         else:
             run = self._request("GET", f"{base}/pipelines/{escaped}", headers=headers, auth=auth).json()
             raw_steps = self._pages(f"{base}/pipelines/{escaped}/steps?pagelen=100", headers=headers, auth=auth, key="values")
@@ -233,9 +254,28 @@ class PipelineService:
                       "conclusion": ((s.get("state") or {}).get("result") or {}).get("name") or ""} for s in raw_steps]
             status = (run.get("state") or {}).get("name") or ""
             conclusion = ((run.get("state") or {}).get("result") or {}).get("name") or ""
-            url = ((run.get("links") or {}).get("html") or {}).get("href") or ""
+        result = {"run_id": str(run_id), "provider": provider, "status": status, "conclusion": conclusion,
+                  "url": run_web_url(provider, repo, run, run_id), "steps": steps}
+        if provider == "bitbucket" and run.get("build_number"):
+            result["build_number"] = run["build_number"]
+        return result
+
+    def get_run_status(self, repo, run_id):
+        """Fetch only the run record (no steps or jobs) for cheap scheduled status checks."""
+        provider, _, base, headers, auth = self._context(repo)
+        if not run_id:
+            raise ValueError("Run ID is required.")
+        run = self._request("GET", f"{base}/{'actions/runs' if provider == 'github' else 'pipelines'}/"
+                            f"{quote(str(run_id), safe='')}", headers=headers, auth=auth).json()
+        if provider == "github":
+            status, conclusion = run.get("status") or "", run.get("conclusion") or ""
+            terminal = status == "completed"
+        else:
+            state = run.get("state") or {}
+            status, conclusion = state.get("name") or "", (state.get("result") or {}).get("name") or ""
+            terminal = status == "COMPLETED"
         return {"run_id": str(run_id), "provider": provider, "status": status, "conclusion": conclusion,
-                "url": url, "steps": steps}
+                "terminal": terminal, "url": run_web_url(provider, repo, run, run_id)}
 
     def get_log(self, repo, run_id, step_id, max_chars=LOG_LIMIT):
         provider, _, base, headers, auth = self._context(repo)
