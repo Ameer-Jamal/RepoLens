@@ -1,3 +1,5 @@
+> The MCP server also ships in [HiveMind](https://github.com/Ameer-Jamal/HiveMind) as `hivemind repolens`. This repository remains the desktop application.
+
 # **RepoLens: AI-Ready Repository and PR Context**
 
 ### **Overview**
